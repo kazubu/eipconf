@@ -21,6 +21,9 @@ import (
     "time"
 )
 
+// execCommand は外部コマンドの起動に使う。テストから差し替えられるように変数にしている。
+var execCommand = exec.Command
+
 // dnsFailureState はトンネルごとのDNS解決失敗状態を保持する。
 // 失敗が継続している間はWARN/ERROR（Slack通知対象）を繰り返さず、
 // 最初の失敗時と復旧時のみ通知するために使う。
@@ -202,7 +205,7 @@ func notifyConfigDiff(gifsToAdd, gifsToModify, gifsToRemove map[string]Interface
 // runCommand はコマンドを実行し、エラーがあれば再試行する
 func runCommand(cmd string, args ...string) error {
     for attempt := 0; attempt < 3; attempt++ {
-        command := exec.Command(cmd, args...)
+        command := execCommand(cmd, args...)
         output, err := command.CombinedOutput()
         if err == nil {
             slog.Info("Command succeeded", "cmd", cmd, "args", args)
@@ -228,7 +231,7 @@ func getCurrentInterfaces() (map[string]InterfaceConfig, map[string]BridgeConfig
     bridgeInterfaces := make(map[string]BridgeConfig)
     vlanInterfaces := make(map[string]string)
 
-    output, err := exec.Command("ifconfig", "-a").Output()
+    output, err := execCommand("ifconfig", "-a").Output()
     if err != nil {
         slog.Error("Failed to get current interfaces", "error", err)
         return gifInterfaces, bridgeInterfaces, vlanInterfaces
@@ -239,7 +242,7 @@ func getCurrentInterfaces() (map[string]InterfaceConfig, map[string]BridgeConfig
         if strings.HasPrefix(line, "gif") {
             gifName := regexp.MustCompile(`gif\d+`).FindString(line)
             if gifName != "" {
-                detail, _ := exec.Command("ifconfig", gifName).Output()
+                detail, _ := execCommand("ifconfig", gifName).Output()
                 detailStr := string(detail)
                 var desc string
                 for _, l := range strings.Split(detailStr, "\n") {
@@ -264,7 +267,7 @@ func getCurrentInterfaces() (map[string]InterfaceConfig, map[string]BridgeConfig
         if strings.HasPrefix(line, "bridge") {
             bridgeName := regexp.MustCompile(`bridge\d+`).FindString(line)
             if bridgeName != "" {
-                detail, _ := exec.Command("ifconfig", bridgeName).Output()
+                detail, _ := execCommand("ifconfig", bridgeName).Output()
                 members := regexp.MustCompile(`member: (\S+)`).FindAllStringSubmatch(string(detail), -1)
                 memberList := []string{}
                 for _, m := range members {
@@ -277,7 +280,7 @@ func getCurrentInterfaces() (map[string]InterfaceConfig, map[string]BridgeConfig
         if regexp.MustCompile(`\w+\.\d+`).MatchString(line) {
             vlanName := regexp.MustCompile(`\w+\.\d+`).FindString(line)
             if vlanName != "" {
-                detail, _ := exec.Command("ifconfig", vlanName).Output()
+                detail, _ := execCommand("ifconfig", vlanName).Output()
                 vlanID := regexp.MustCompile(`vlan: (\d+)`).FindStringSubmatch(string(detail))
                 if len(vlanID) == 2 {
                     vlanInterfaces[vlanName] = vlanID[1]
@@ -316,7 +319,7 @@ func loadSettings(filename string) (Settings, error) {
 
 // getInterfaceAddr は指定されたインターフェイスのアドレスを取得
 func getInterfaceAddr(iface string, isIPv6 bool) (string, error) {
-    output, err := exec.Command("ifconfig", iface).Output()
+    output, err := execCommand("ifconfig", iface).Output()
     if err != nil {
         return "", fmt.Errorf("failed to get interface address: %v", err)
     }
@@ -756,7 +759,7 @@ func waitForInterfacesRemoval(interfaces []string) error {
     start := time.Now()
 
     for time.Since(start) < timeout {
-        output, err := exec.Command("ifconfig", "-a").Output()
+        output, err := execCommand("ifconfig", "-a").Output()
         if err != nil {
             slog.Warn("Failed to check interfaces removal", "error", err)
             time.Sleep(interval)

@@ -148,6 +148,32 @@ Logs are output to both the console and to the file specified by `log_file`.
 - **Fetch Interval**
   The configuration is re-fetched every `fetch_interval` seconds, and updates are applied only when necessary.
 
+## Testing
+
+Run the unit tests (no root privileges required; ifconfig is faked):
+
+``` bash
+go test ./...
+```
+
+These include regression tests that pin the exact `ifconfig` argument sequences issued by the tool and the parsing of FreeBSD-style `ifconfig` output.
+
+### Real-machine regression test
+
+To verify on an actual FreeBSD host that the `ifconfig` argument syntax and output format still match what this tool expects (e.g., after an OS upgrade), run as root:
+
+``` bash
+sudo EIPCONF_IFCONFIG_TEST=1 go test -v -run TestRealIfconfig
+```
+
+To also cover VLAN creation and bridge membership, specify a physical interface:
+
+``` bash
+sudo EIPCONF_IFCONFIG_TEST=1 EIPCONF_TEST_PHYS_IFACE=em0 go test -v -run TestRealIfconfig
+```
+
+The test creates temporary interfaces (`gif31990`, `gif31991`, `bridge31990`, and optionally `<iface>.3999` with VLAN ID 3999), verifies them, and destroys them afterwards. It aborts without touching anything if interfaces with those names already exist.
+
 ## License
 
 This project is licensed under the MIT License. See the LICENSE file for details.
