@@ -7,8 +7,43 @@ on:
   pull_request:
 
 jobs:
-  test-build:
+  build:
+    name: Build (cross-compile for FreeBSD amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet and unit tests on host
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Cross-compile binary and test binary
+        env:
+          GOOS: freebsd
+          GOARCH: amd64
+          # 純Goの静的バイナリにすることでFreeBSDバージョン間のABI差異の影響を受けない
+          CGO_ENABLED: "0"
+        run: |
+          go build -o eipconf-freebsd-amd64 .
+          go test -c -o eipconf.test .
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: freebsd-binaries
+          path: |
+            eipconf-freebsd-amd64
+            eipconf.test
+          if-no-files-found: error
+
+  test:
     name: FreeBSD ${{ matrix.release }}
+    needs: build
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -16,47 +51,45 @@ jobs:
         # vmactions/freebsd-vm がサポートする 14.2 以降の全リリース (x86_64)
         release: ["14.2", "14.3", "14.4", "14.5", "15.0", "15.1"]
     steps:
-      - uses: actions/checkout@v7
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: freebsd-binaries
 
-      - name: Test and build on FreeBSD ${{ matrix.release }}
+      - name: Run tests on FreeBSD ${{ matrix.release }}
         uses: vmactions/freebsd-vm@v1
         with:
           release: "${{ matrix.release }}"
           arch: x86_64
           usesh: true
-          prepare: |
-            pkg install -y go
           run: |
             set -ex
             freebsd-version
-            go version
-            # VM内はroot権限で動くため、実機ifconfig regressionテストも有効化する
-            EIPCONF_IFCONFIG_TEST=1 go test -v ./...
-            go build -o eipconf-freebsd${{ matrix.release }}-amd64 .
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: eipconf-freebsd${{ matrix.release }}-amd64
-          path: eipconf-freebsd${{ matrix.release }}-amd64
-          if-no-files-found: error
+            chmod +x eipconf.test eipconf-freebsd-amd64
+            # リリースするバイナリと同一ソースから作ったテストバイナリを実行
+            # (VM内はrootなので実機ifconfig regressionテストも有効化)
+            EIPCONF_IFCONFIG_TEST=1 ./eipconf.test -test.v
+            # リリースバイナリ自体がこのバージョンのABIで実行できることを確認
+            # (設定ファイルなしの場合は exit 1 が正常な動作)
+            st=0; ./eipconf-freebsd-amd64 --config /nonexistent.json || st=$?
+            [ "$st" -eq 1 ]
 
   release:
     name: Upload to GitHub Releases
-    needs: test-build
+    needs: test
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download all artifacts
+      - name: Download binaries
         uses: actions/download-artifact@v4
         with:
+          name: freebsd-binaries
           path: dist
-          merge-multiple: true
 
-      - name: Create release and upload binaries
+      - name: Create release and upload binary
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
+          files: dist/eipconf-freebsd-amd64
           generate_release_notes: true
