@@ -16,9 +16,27 @@ import (
     "os/signal"
     "regexp"
     "strings"
+    "sync"
     "syscall"
     "time"
 )
+
+// dnsFailureState はトンネルごとのDNS解決失敗状態を保持する。
+// 失敗が継続している間はWARN/ERROR（Slack通知対象）を繰り返さず、
+// 最初の失敗時と復旧時のみ通知するために使う。
+var dnsFailureState sync.Map
+
+// markDNSFailure は失敗状態を記録し、すでに失敗中だったかを返す
+func markDNSFailure(tunnelID string) bool {
+    _, alreadyFailing := dnsFailureState.LoadOrStore(tunnelID, true)
+    return alreadyFailing
+}
+
+// clearDNSFailure は失敗状態を解除し、失敗中だったかを返す
+func clearDNSFailure(tunnelID string) bool {
+    _, wasFailing := dnsFailureState.LoadAndDelete(tunnelID)
+    return wasFailing
+}
 
 type Settings struct {
     ConfigSource         string `json:"config_source"`
@@ -409,15 +427,25 @@ func fetchConfig(source string, currentGifs map[string]InterfaceConfig, settings
         if config.DstAddr == "" && config.DstHostname != "" {
             ips, err := net.LookupIP(config.DstHostname)
             if err != nil {
+                alreadyFailing := markDNSFailure(config.TunnelID)
                 if current, exists := currentGifs[gif]; exists {
                     config.DstAddr = current.Dst
-                    slog.Warn("Failed to resolve dst_hostname, using existing dst_addr", "tunnel_id", config.TunnelID, "dst_hostname", config.DstHostname, "dst_addr", config.DstAddr, "error", err)
+                    if alreadyFailing {
+                        slog.Info("Failed to resolve dst_hostname (still failing), using existing dst_addr", "tunnel_id", config.TunnelID, "dst_hostname", config.DstHostname, "dst_addr", config.DstAddr, "error", err)
+                    } else {
+                        slog.Warn("Failed to resolve dst_hostname, using existing dst_addr", "tunnel_id", config.TunnelID, "dst_hostname", config.DstHostname, "dst_addr", config.DstAddr, "error", err)
+                    }
                 } else {
-                    slog.Error("Skipping tunnel due to unresolvable dst_hostname", "index", i, "tunnel_id", config.TunnelID, "dst_hostname", config.DstHostname, "error", err)
+                    if alreadyFailing {
+                        slog.Info("Skipping tunnel due to unresolvable dst_hostname (still failing)", "index", i, "tunnel_id", config.TunnelID, "dst_hostname", config.DstHostname, "error", err)
+                    } else {
+                        slog.Error("Skipping tunnel due to unresolvable dst_hostname", "index", i, "tunnel_id", config.TunnelID, "dst_hostname", config.DstHostname, "error", err)
+                    }
                     continue
                 }
             } else {
                 var resolvedAddr string
+                resolutionOK := true
                 if current, exists := currentGifs[gif]; exists {
                     for _, ip := range ips {
                         if ip.String() == current.Dst {
@@ -438,15 +466,36 @@ func fetchConfig(source string, currentGifs map[string]InterfaceConfig, settings
                         }
                     }
                     if resolvedAddr == "" {
+                        resolutionOK = false
+                        alreadyFailing := markDNSFailure(config.TunnelID)
                         if current, exists := currentGifs[gif]; exists {
                             resolvedAddr = current.Dst
-                            slog.Warn("No suitable IP found for dst_hostname, using existing dst_addr", "tunnel_id", config.TunnelID, "dst_hostname", config.DstHostname, "dst_addr", resolvedAddr, "isIPv6", isIPv6)
+                            if alreadyFailing {
+                                slog.Info("No suitable IP found for dst_hostname (still failing), using existing dst_addr", "tunnel_id", config.TunnelID, "dst_hostname", config.DstHostname, "dst_addr", resolvedAddr, "isIPv6", isIPv6)
+                            } else {
+                                slog.Warn("No suitable IP found for dst_hostname, using existing dst_addr", "tunnel_id", config.TunnelID, "dst_hostname", config.DstHostname, "dst_addr", resolvedAddr, "isIPv6", isIPv6)
+                            }
                         } else {
-                            slog.Error("Skipping tunnel due to no suitable IP for dst_hostname", "index", i, "tunnel_id", config.TunnelID, "dst_hostname", config.DstHostname, "isIPv6", isIPv6)
+                            if alreadyFailing {
+                                slog.Info("Skipping tunnel due to no suitable IP for dst_hostname (still failing)", "index", i, "tunnel_id", config.TunnelID, "dst_hostname", config.DstHostname, "isIPv6", isIPv6)
+                            } else {
+                                slog.Error("Skipping tunnel due to no suitable IP for dst_hostname", "index", i, "tunnel_id", config.TunnelID, "dst_hostname", config.DstHostname, "isIPv6", isIPv6)
+                            }
                             continue
                         }
                     } else {
                         slog.Info("Resolved dst_hostname to IP", "tunnel_id", config.TunnelID, "dst_hostname", config.DstHostname, "dst_addr", resolvedAddr)
+                    }
+                }
+                if resolutionOK && clearDNSFailure(config.TunnelID) {
+                    slog.Info("dst_hostname resolution recovered", "tunnel_id", config.TunnelID, "dst_hostname", config.DstHostname, "dst_addr", resolvedAddr)
+                    if settings.SlackWebhookURL != "" {
+                        hostname, err := os.Hostname()
+                        if err != nil {
+                            hostname = "unknown"
+                        }
+                        msg := fmt.Sprintf("[%s] [INFO]: dst_hostname resolution recovered tunnel_id=`%s` dst_hostname=`%s` dst_addr=`%s`", hostname, config.TunnelID, config.DstHostname, resolvedAddr)
+                        go sendToSlack(msg, slog.LevelInfo, &settings)
                     }
                 }
                 config.DstAddr = resolvedAddr
